@@ -7,16 +7,18 @@ begin   # Φόρτωση των απαραίτητων βιβλιοθηκών
     using ImageMagick                                                                               # υποστήριξη μορφών εικόνας (jpg, bmp)
     using Images                                                                                    # επεξεργασία εικόνων (channelview, ...)
     using Random                                                                                    # γεννήτριες τυχαίων αριθμών (MersenneTwister, RandomDevice)
+    using StaticArrays                                                                              # SVector για γρήγορα διανύσματα σταθερού μεγέθους
     using Profile                                                                                   # profiling μιας εκτέλεσης (@profile)
     using Statistics                                                                                # στατιστικά (mean, median, std)
     using BenchmarkTools                                                                            # μετρήσεις επιδόσεων (@benchmark)
 end
 
-# Ορισμός του agent: συνεχής 2D agent (pos, vel προστίθενται αυτόματα από το ContinuousAgent). Δεν έχει πεδίο path: η διαδρομή κάθε agent κρατιέται στον pathfinder A* (agent_paths).
+# Ορισμός του agent: συνεχής 2D agent (pos, vel προστίθενται αυτόματα από το ContinuousAgent). Το πεδίο path κρατά τη διαδρομή του agent ως grid cells.
 Agents.@agent struct AgentEscapes(ContinuousAgent{2, Float64})
     age::Float64                                                                                    # ηλικία (έτη)
     mass::Float64                                                                                   # μάζα (kg), χρησιμοποιείται στις ελαστικές συγκρούσεις
     toxicload::Float64                                                                              # συνολικό τρέχον τοξικό φορτίο (άθροισμα TL1+TL2+TL3)
+    path::Vector{Tuple{Int,Int}}                                                                    # ΜΟΝΟ grid path: τα εναπομείναντα cells της διαδρομής
     pathX::Vector{Float64}                                                                          # ιστορικό θέσης x (για trail/καταγραφή)
     pathY::Vector{Float64}                                                                          # ιστορικό θέσης y (για trail/καταγραφή)
     TL1::Vector{Float64}                                                                            # ιστορικό τοξικού φορτίου για το 1ο σύμπτωμα (οσμή)
@@ -83,7 +85,7 @@ NPM_int = round.(Int, NPM)                                                      
 begin   # Παράμετροι μοντέλου
     const METERS_TO_PIXELS = 723.37 / 2500.0                                                        # συντελεστής μετατροπής μέτρων σε pixels του χάρτη
     dt = 1.0                                                                                        # χρονικό βήμα (s) ανά επανάληψη του μοντέλου
-
+    
     age_range = (22, 60)                                                                            # εύρος ηλικίας (έτη)
     speed_range = (4.0, 7.0)                                                                        # εύρος αρχικής ταχύτητας (vx, vy) του agent
     mass_range = (50, 80)                                                                           # εύρος μάζας (kg)
@@ -96,6 +98,28 @@ begin   # Παράμετροι μοντέλου
 end
 
 dests = [(500., 854.), (120., 248.)]                                                                # συντεταγμένες (x, y) των δύο εξόδων διαφυγής
+
+function move_along_precomputed_path!(agent::AgentEscapes, speed, dt)
+    # Ο agent καλύπτει ακριβώς απόσταση speed*dt ανά βήμα: όταν φτάνει σε ένα waypoint, το υπόλοιπο της απόστασης
+    # συνεχίζει προς τα επόμενα (ίδια συμπεριφορά με το move_along_route! του A* στο Agents.jl). Χωρίς αυτή τη μεταφορά
+    # ο agent θα σταματούσε σε κάθε waypoint και θα έχανε το υπόλοιπο, κινούμενος ~10-15% πιο αργά από το μοντέλο ταχύτητας.
+    remaining = speed * dt                                                                          # απόσταση που απομένει να καλυφθεί σε αυτό το βήμα
+    pos = agent.pos                                                                                 # τρέχουσα θέση
+    while !isempty(agent.path) && remaining > 0                                                     # όσο υπάρχουν waypoints και απομένει απόσταση (με speed == 0 δεν κινείται)
+        cell = agent.path[1]                                                                        # επόμενο waypoint (grid cell)
+        target = SVector{2,Float64}(cell[1], cell[2])                                               # θέση του waypoint
+        d = norm(target .- pos)                                                                     # απόσταση ως το waypoint
+        if d <= remaining                                                                           # το waypoint φτάνεται μέσα σε αυτό το βήμα (και όταν d == 0: χωρίς διαίρεση με 0)
+            pos = target                                                                            # ο agent φτάνει στο waypoint
+            remaining -= d                                                                          # η απόσταση που περισσεύει συνεχίζει προς το επόμενο waypoint
+            popfirst!(agent.path)                                                                   # το waypoint αφαιρείται από το path
+        else
+            pos = pos .+ (target .- pos) ./ d .* remaining                                          # κίνηση κατά την απόσταση που απομένει προς το waypoint (d > remaining > 0)
+            remaining = 0.0                                                                         # η απόσταση του βήματος εξαντλήθηκε
+        end
+    end
+    agent.pos = pos                                                                                 # νέα θέση του agent
+end
 
 #
 # Βοηθητική συνάρτηση: επιστρέφει true αν η θέση απέχει <= radius από οποιαδήποτε έξοδο (τότε σταματούν η κίνηση και η συσσώρευση TL).
@@ -134,7 +158,13 @@ function agent_step!(person, model)
     elseif person.toxicload >= 3
         speed = 0.0                                                                                 # θανατηφόρο φορτίο (TL >= 3): ο agent ακινητοποιείται
     end
-    move_along_route!(person, model, model.pathfinderPM, speed * METERS_TO_PIXELS, model.dt)        # κίνηση κατά μήκος της διαδρομής του A* (move_along_route!) με ταχύτητα μετατραμένη σε pixels
+    if PATHFINDER_TYPE == "per_agent"
+        # Per agent: κίνηση κατά μήκος της διαδρομής του A* του Agents.jl (pathfinder.agent_paths, συνεχείς συντεταγμένες)
+        move_along_route!(person, model, model.pathfinderPM, speed * METERS_TO_PIXELS, model.dt)        # κίνηση κατά μήκος της διαδρομής του A* (move_along_route!) με ταχύτητα μετατραμένη σε pixels
+    else
+        # Full field: κίνηση κατά μήκος του grid path a.path (με μεταφορά του υπολοίπου του βήματος)
+        move_along_precomputed_path!(person, speed * METERS_TO_PIXELS, model.dt)                        # κίνηση κατά μήκος του προϋπολογισμένου path (cells) με ταχύτητα μετατραμένη σε pixels
+    end
     push!(person.pathX, person.pos[1])                                                              # καταγραφή νέας θέσης για το trail
     push!(person.pathY, person.pos[2])
 end
@@ -263,16 +293,123 @@ function update_toxic_load(Ct, TLcurrent, dt)
     return TL
 end
 
+# Μετατροπή θέσης (x, y) σε cell του πλέγματος με περιορισμό εντός των διαστάσεων dims (μέθοδος για Tuple).
+@inline function world_to_cell(p::Tuple{Float64,Float64}, dims::Tuple{Int,Int})
+    i = clamp(Int(floor(p[1])), 1, dims[1])                                                         # ακέραιο τμήμα της 1ης συντεταγμένης, εντός ορίων
+    j = clamp(Int(floor(p[2])), 1, dims[2])                                                         # ακέραιο τμήμα της 2ης συντεταγμένης, εντός ορίων
+    return (i, j)                                                                                   # το cell (i, j)
+end
+
+# Ίδια μετατροπή για θέση τύπου SVector (πεδίο pos των agents).
+@inline function world_to_cell(p::SVector{2,Float64}, dims::Tuple{Int,Int})
+    i = clamp(Int(floor(p[1])), 1, dims[1])                                                         # ακέραιο τμήμα της 1ης συντεταγμένης, εντός ορίων
+    j = clamp(Int(floor(p[2])), 1, dims[2])                                                         # ακέραιο τμήμα της 2ης συντεταγμένης, εντός ορίων
+    return (i, j)                                                                                   # το cell (i, j)
+end
+
+# Επιστρέφει τη λίστα των cells στα οποία διαφέρουν οι δύο ακέραιοι χάρτες κόστους (είσοδος για την αυξητική ενημέρωση του D* Lite).
+function find_changed_cells(old::AbstractMatrix{Int}, new::AbstractMatrix{Int})
+    cells = Tuple{Int,Int}[]                                                                        # λίστα αλλαγμένων cells
+    @inbounds for i in axes(old,1), j in axes(old,2)                                                # σάρωση όλων των cells (χωρίς έλεγχο ορίων για ταχύτητα)
+        old[i,j] != new[i,j] && push!(cells, (i,j))                                                 # αν το κόστος άλλαξε, το cell προστίθεται στη λίστα
+    end
+    return cells                                                                                    # επιστροφή των αλλαγμένων cells
+end
+
+# Από τις διαδρομές προς τις εξόδους επιλέγει τη συντομότερη (λιγότερα cells)· αγνοεί τις κενές και επιστρέφει κενή διαδρομή αν δεν υπάρχει καμία.
+function choose_best_path(paths::Vector{Vector{Tuple{Int,Int}}})
+    filter!(!isempty, paths)                                                                        # αφαίρεση των κενών διαδρομών (in-place)
+    isempty(paths) && return Tuple{Int,Int}[]                                                       # καμία διαδρομή: επιστρέφει κενή
+    return paths[argmin(length.(paths))]                                                            # η διαδρομή με το μικρότερο μήκος
+end
+
+# ---------------- A* full-field: backward Dijkstra from an exit (A* with no start, h ≡ 0) ----------------
+
+# Πεδίο κόστους g(s) = ελάχιστο κόστος από το cell s ως την έξοδο `goal`, με τα κόστη ακμών (delta_cost), τη γειτονιά
+# (get_neighbors) και τον έλεγχο βατότητας (inbounds) του A* pathfinder του Agents.jl, όπως στην find_path.
+# Χωρίς σημείο εκκίνησης δεν υπάρχει ευρετική (h ≡ 0): ο A* γίνεται Dijkstra προς τα πίσω από την έξοδο και τρέχει
+# μέχρι να αδειάσει η open list, δηλαδή υπολογίζει όλα τα προσβάσιμα cells (full-field). Τα κόστη είναι συμμετρικά.
+"""
+    astar_full_field(pathfinder::AStar{2}, goal) -> Matrix{Int}
+
+Cost-to-go field of `goal` (`typemax(Int)` = unreachable): A* of `pathfinder` run backwards from `goal` with
+no start, so `h ≡ 0` and the search is Dijkstra over the whole walkable grid. Same edge costs, neighborhood
+and walkability test as `Pathfinding.find_path`. Not incremental: recomputed from scratch on every call.
+"""
+function astar_full_field(pathfinder::AStar{2}, goal::Tuple{Int,Int})
+    g = fill(typemax(Int), size(pathfinder.walkmap))                                                # g = ∞ (typemax) για όλα τα cells
+    Pathfinding.inbounds(goal, pathfinder) || return g                                              # μη βατή έξοδος: κανένα cell δεν τη φτάνει
+    g[goal...] = 0                                                                                  # κόστος της εξόδου = 0
+    open_list = Pathfinding.PriorityQueue{Tuple{Int,Int},Int}()                                     # open list του A* (ίδια δομή με την find_path)· κλειδί = g, αφού h ≡ 0
+    open_list[goal] = 0                                                                             # η αναζήτηση ξεκινά από την έξοδο
+    while !isempty(open_list)                                                                       # μέχρι να αδειάσει η open list (full-field)
+        cur, g_cur = Pathfinding.dequeue_pair!(open_list)                                           # το cell με το μικρότερο g
+        for nbor in Pathfinding.get_neighbors(cur, pathfinder)                                      # γείτονες με τη γειτονιά του A*
+            Pathfinding.inbounds(nbor, pathfinder) || continue                                      # μόνο εντός ορίων και βατοί
+            new_g = g_cur + Pathfinding.delta_cost(pathfinder, nbor, cur)                           # κόστος από τον γείτονα ως την έξοδο μέσω του cur
+            if new_g < g[nbor...]                                                                   # βρέθηκε φθηνότερη διαδρομή
+                g[nbor...] = new_g                                                                  # ενημέρωση του g
+                open_list[nbor] = new_g                                                             # εισαγωγή/μείωση κλειδιού στην open list
+            end
+        end
+    end
+    return g                                                                                        # το πεδίο κόστους της εξόδου
+end
+
+# Διαδρομή από το cell `start` ως την έξοδο `goal` πάνω στο πεδίο g: σε κάθε βήμα μετάβαση στον γείτονα που ελαχιστοποιεί
+# c(s,s') + g(s'), με την ίδια σειρά γειτόνων και τον ίδιο κανόνα με την extract_path του D* Lite.
+"""
+    extract_field_path(pathfinder::AStar{2}, g, start, goal; max_steps = 10_000) -> Vector{Tuple{Int,Int}}
+
+Greedy descent of the cost-to-go field `g` from `start` to `goal` (same rule and neighbor order as the
+D* Lite `extract_path`). Unreachable neighbors (`typemax(Int)`) are skipped.
+"""
+function extract_field_path(pathfinder::AStar{2}, g::Matrix{Int}, start::Tuple{Int,Int}, goal::Tuple{Int,Int}; max_steps = 10_000)
+    path = Tuple{Int,Int}[start]                                                                    # η διαδρομή ξεκινά από το cell του agent
+    cur = start                                                                                     # τρέχον cell
+    for _ in 1:max_steps                                                                            # όριο βημάτων για προστασία από ατέρμονο βρόχο
+        cur == goal && break                                                                        # έφτασε στην έξοδο
+        best = nothing                                                                              # καλύτερος γείτονας
+        best_val = typemax(Int)                                                                     # και η τιμή του c(cur,n) + g(n)
+        for n in Pathfinding.get_neighbors(cur, pathfinder)                                         # γείτονες με τη γειτονιά του A*
+            Pathfinding.inbounds(n, pathfinder) || continue                                         # μόνο εντός ορίων και βατοί
+            g[n...] == typemax(Int) && continue                                                     # μη προσβάσιμος γείτονας (αποφυγή υπερχείλισης)
+            val = Pathfinding.delta_cost(pathfinder, cur, n) + g[n...]                              # c(cur,n) + g(n)
+            if val < best_val                                                                       # νέο ελάχιστο
+                best_val = val
+                best = n
+            end
+        end
+        best === nothing && break                                                                   # καμία γνωστή διαδρομή
+        cur = best                                                                                  # μετάβαση στον καλύτερο γείτονα
+        push!(path, cur)                                                                            # η επόμενη κορυφή της διαδρομής
+    end
+    return path                                                                                     # η διαδρομή (cells) ως την έξοδο
+end
+
 # --- Benchmark parameters ---
+# Pathfinder type (as in the SLAB video scripts): environment variable EVAC_PATHFINDER = full_field | per_agent (default per_agent).
+# Τύπος pathfinder (όπως στα SLAB βίντεο-scripts): μεταβλητή περιβάλλοντος EVAC_PATHFINDER = full_field | per_agent (προεπιλογή per_agent).
+const PATHFINDER_TYPE = lowercase(get(ENV, "EVAC_PATHFINDER", "per_agent"))                         # επιλογή τύπου pathfinder για όλο το benchmark
+PATHFINDER_TYPE in ("full_field", "per_agent") || error("Άγνωστος τύπος pathfinder «$(PATHFINDER_TYPE)»: χρησιμοποίησε full_field ή per_agent")  # έλεγχος της τιμής
+println("Pathfinder type: ", PATHFINDER_TYPE == "full_field" ? "Full field" : "Per agent")          # ενημερωτικό μήνυμα
 const BENCHMARK_SCENARIO = "SCENARIO 3"                                                             # σενάριο (φάκελος) του benchmark: στο όνομα και στη θέση του αρχείου Excel και στο Summary
-const BENCHMARK_ALGORITHM = "AStar SLAB"                                                            # όνομα αλγορίθμου (στις παραμέτρους του Summary και στο όνομα του αρχείου Excel)
-const BENCHMARK_DESCRIPTION = "A* on AbsolutePenaltyMap = heightmap + current CM; every agent replanned on each CM switch | CMs from the SLAB dispersion model"  # σύντομη περιγραφή του σεναρίου (γράφεται στο Summary)
+const BENCHMARK_ALGORITHM = PATHFINDER_TYPE == "full_field" ? "AStarFullField SLAB" : "AStar SLAB"  # όνομα αλγορίθμου ανάλογα με τον τύπο pathfinder (Summary και όνομα του αρχείου Excel)
+const BENCHMARK_DESCRIPTION = PATHFINDER_TYPE == "full_field" ?                                     # σύντομη περιγραφή του σεναρίου ανάλογα με τον τύπο pathfinder (γράφεται στο Summary)
+    "A* full-field: A* without a start (h = 0) = backward Dijkstra per exit on AbsolutePenaltyMap = heightmap + current CM; fields recomputed from scratch on each CM switch | CMs from the SLAB dispersion model" :
+    "A* (Agents.jl) per agent on AbsolutePenaltyMap = heightmap + current CM; every agent replanned on each CM switch | CMs from the SLAB dispersion model"
 const BENCHMARK_MAX_RUNS = 100                                                                      # αριθμός runs ανά πλήθος agents
 const BENCHMARK_AGENT_COUNTS = [5, 10, 25, 50, 75, 100]                                             # πλήθη agents που δοκιμάζονται (ένα φύλλο Excel για κάθε πλήθος)
 const BENCHMARK_TL_CAP_PER_AGENT = 3.0                                                              # άνω όριο TL ανά agent για το άθροισμα SumTL_capped
 const TL_INCAPACITATED = 3.0                                                                        # TL από το οποίο ο agent θεωρείται ανίκανος (ταχύτητα 0, βλ. agent_step!)
 const PROJECTION_MAX_STEPS = 10800                                                                  # μέγιστα επιπλέον βήματα της προβολής (3 ώρες, χωρίς χρονομέτρηση) για την επίλυση των stranded agents μετά το T
-const BENCHMARK_EXTRA_CONFIG = Tuple{String,Any}[]                                                  # επιπλέον παράμετροι του σεναρίου για το Summary (καμία σε αυτό το σενάριο)
+const BENCHMARK_EXTRA_CONFIG = PATHFINDER_TYPE == "full_field" ? Tuple{String,Any}[                 # επιπλέον παράμετροι για το Summary ανάλογα με τον τύπο pathfinder
+    ("Planners", "one cost-to-go field per exit (A* with no start, h = 0 = backward Dijkstra), shared by all agents"),
+    ("Replanning", "fields recomputed from scratch on every CM switch (not incremental)"),
+] : Tuple{String,Any}[
+    ("Planners", "A* of Agents.jl per agent (plan_best_route! to every exit), replanned from scratch for every agent on each CM switch"),
+]
+pushfirst!(BENCHMARK_EXTRA_CONFIG, ("Pathfinder type (EVAC_PATHFINDER)", PATHFINDER_TYPE))          # ο τύπος pathfinder γράφεται πρώτος στις επιπλέον παραμέτρους
 
 append!(BENCHMARK_EXTRA_CONFIG, Tuple{String,Any}[                                                  # παράμετροι της περίπτωσης SLAB για το Summary (βλ. το μπλοκ φόρτωσης)
     ("CMs", "SLAB dispersion model (scripts/slab_to_concentration_maps.jl)"),
@@ -309,9 +446,15 @@ separately from pure simulation stepping. Pathfinding allocations / GC time are 
 Agent outcomes (evacuated / incapacitated / stranded + projection) are tracked outside the
 timed regions — see `evaluate_outcomes!`.
 
-Pathfinding (A*): initial planning is `plan_best_route!` for every agent after syncing CM1 into the
-A* penalty map; on every CM switch the penalty map is updated in place and every agent is replanned
-with `plan_best_route!`.
+Pathfinding depends on `PATHFINDER_TYPE` (env `EVAC_PATHFINDER`):
+
+- `per_agent` (default): the A* of Agents.jl, `plan_best_route!` for every agent to every exit (initial planning),
+  and again for every agent on every CM switch; agents follow `pathfinder.agent_paths` with `move_along_route!`.
+- `full_field`: the A* of the `AStar` pathfinder without a start, i.e. h ≡ 0 — a backward
+  Dijkstra from every exit over the whole grid (`astar_full_field`, same edge costs, neighborhood and
+  walkability as `Pathfinding.find_path`). Initial planning = one field per exit + the first path extraction
+  for every agent; on every CM switch the fields are recomputed FROM SCRATCH (no incremental update) and the
+  paths are re-extracted (`extract_field_path`).
 
 No CSV/video is written from this function; higher-level code handles aggregation/Excel.
 """
@@ -324,7 +467,7 @@ function run_one_benchmark(; num_agents::Int, t_steps::Int = BENCHMARK_T_STEPS, 
     # space would carry stale ids from earlier models (warm-up / previous runs) into this one.
     local_space = ContinuousSpace(size(NPM); periodic = false, spacing = 1)                         # νέος χώρος για κάθε run (βλ. σχόλιο παραπάνω)
     local_cost_metric_obj = AbsolutePenaltyMap(local_NPM_int, MaxDistance{2}())                     # AbsolutePenaltyMap πάνω στον τοπικό χάρτη κόστους
-    local_pathfinderPM = AStar(local_space; walkmap = walkmap, cost_metric = local_cost_metric_obj)  # τοπικός A* pathfinder για αυτό το run
+    local_pathfinderPM = AStar(local_space; walkmap = walkmap, cost_metric = local_cost_metric_obj) # τοπικός A* pathfinder για αυτό το run (δίνει τα κόστη ακμών και τη γειτονιά)
     local_properties = (                                                                            # ιδιότητες του μοντέλου του run
         pathfinderPM = local_pathfinderPM,
         heightmap    = heightmap,
@@ -366,7 +509,7 @@ function run_one_benchmark(; num_agents::Int, t_steps::Int = BENCHMARK_T_STEPS, 
         add_agent!(
             pos, AgentEscapes, model_run,
             vel, age, mass, 0.0,                                                                    # (αρχικό toxicload = 0.0)
-            [pos[1]], [pos[2]],                                                                     # pathX, pathY: αρχική θέση
+            Tuple{Int,Int}[], [pos[1]], [pos[2]],                                                   # κενό path (συμπληρώνεται από τον planner), pathX, pathY: αρχική θέση
             [0.0], [0.0], [0.0]                                                                     # TL1, TL2, TL3: αρχικό φορτίο 0
         )
     end
@@ -379,13 +522,31 @@ function run_one_benchmark(; num_agents::Int, t_steps::Int = BENCHMARK_T_STEPS, 
     @. local_NPM_int = Int(round(heightmap + penalty_map))                                          # ανανέωση του τοπικού ακέραιου χάρτη κόστους = heightmap + penalty_map
     Pathfinding.penaltymap(local_pathfinderPM) .= local_NPM_int                                     # συγχρονισμός του penalty map του A* pathfinder με τον χάρτη κόστους (in-place)
 
-    tm_init = @timed for a in allagents(model_run)                                                  # χρονομέτρηση του αρχικού σχεδιασμού: καλύτερη διαδρομή προς μία από τις εξόδους για κάθε agent
-        plan_best_route!(a, dests, local_pathfinderPM)                                              # σχεδιασμός διαδρομής του agent προς την καλύτερη έξοδο (plan_best_route!)
+    grid_dims  = size(NPM_int)                                                                      # διαστάσεις του χάρτη (cells)
+    exit_cells = [world_to_cell(g, grid_dims) for g in dests]                                       # cell κάθε εξόδου
+
+    if PATHFINDER_TYPE == "full_field"
+        # Full field: ένα πεδίο κόστους ανά έξοδο (A* χωρίς start, h ≡ 0), κοινό για όλους τους agents
+        tm_init = @timed [astar_full_field(local_pathfinderPM, goal_cell) for goal_cell in exit_cells]  # χρονομέτρηση των πεδίων κόστους: ένας A* χωρίς start (Dijkstra) ανά έξοδο
+        local_fields = tm_init.value                                                                    # τα πεδία κόστους (ένα ανά έξοδο)
+
+        tm_extract = @timed for a in allagents(model_run)                                               # χρονομέτρηση της εξαγωγής των αρχικών διαδρομών
+            start = world_to_cell(a.pos, grid_dims)                                                     # cell εκκίνησης του agent
+            paths = [extract_field_path(local_pathfinderPM, fld, start, goal) for (fld, goal) in zip(local_fields, exit_cells)]  # διαδρομή προς κάθε έξοδο
+            a.path = choose_best_path(paths)                                                            # κρατιέται η συντομότερη διαδρομή
+        end
+    else
+        # Per agent: ο A* του Agents.jl υπολογίζει για κάθε agent την καλύτερη διαδρομή προς τις εξόδους
+        local_fields = Matrix{Int}[]                                                                # δεν χρησιμοποιείται σε αυτόν τον τύπο
+        tm_init = @timed for a in allagents(model_run)                                                  # χρονομέτρηση του αρχικού σχεδιασμού: καλύτερη διαδρομή προς μία από τις εξόδους για κάθε agent
+            plan_best_route!(a, dests, local_pathfinderPM)                                              # σχεδιασμός διαδρομής του agent προς την καλύτερη έξοδο (plan_best_route!)
+        end
+        tm_extract = (time = 0.0, bytes = 0, gctime = 0.0)                                          # δεν υπάρχει ξεχωριστή εξαγωγή διαδρομών: το plan_best_route! τις αποθηκεύει
     end
 
-    initial_pf_time = tm_init.time                                                                  # χρόνος αρχικού σχεδιασμού (s)
-    pf_bytes = tm_init.bytes                                                                        # bytes που δεσμεύτηκαν (allocations) στον σχεδιασμό
-    pf_gc = tm_init.gctime                                                                          # χρόνος garbage collection στον σχεδιασμό
+    initial_pf_time = tm_init.time + tm_extract.time                                                # αρχικός χρόνος σχεδιασμού = αρχικοποίηση planners + εξαγωγή διαδρομών (s)
+    pf_bytes = tm_init.bytes + tm_extract.bytes                                                     # bytes που δεσμεύτηκαν (allocations) στον σχεδιασμό
+    pf_gc = tm_init.gctime + tm_extract.gctime                                                      # χρόνος garbage collection στον σχεδιασμό
     replan_time = 0.0                                                                               # συνολικός χρόνος επανασχεδιασμού (s)
     sim_step_time = 0.0                                                                             # συνολικός χρόνος των βημάτων προσομοίωσης (s), χωρίς τον σχεδιασμό
     evac_t = Dict{Int,Float64}()                                                                    # χρόνος διαφυγής ανά agent id
@@ -403,11 +564,24 @@ function run_one_benchmark(; num_agents::Int, t_steps::Int = BENCHMARK_T_STEPS, 
                 penalty_map .= cm_list[current_map_idx]                                             # ενημέρωση του global penalty_map με το νέο CM
                 @. local_NPM_int = Int(round(heightmap + penalty_map))                              # ανανέωση του τοπικού ακέραιου χάρτη κόστους
 
-                # A* update: sync the pathfinder penalty map and replan every agent from its current position
-                # Ενημέρωση A*: συγχρονισμός του penalty map του pathfinder και εκ νέου σχεδιασμός διαδρομής για κάθε agent από την τρέχουσα θέση του
                 Pathfinding.penaltymap(local_pathfinderPM) .= local_NPM_int                         # συγχρονισμός του penalty map του A* pathfinder (in-place)
-                for a in allagents(model_run)                                                       # επανασχεδιασμός για όλους τους agents
-                    plan_best_route!(a, model_run.goal, local_pathfinderPM)                         # νέα διαδρομή προς την καλύτερη έξοδο με plan_best_route!
+                if PATHFINDER_TYPE == "full_field"
+                    # A* full-field: no incremental update — every exit's field is recomputed from scratch on the new costs
+                    # A* full-field: χωρίς αυξητική ενημέρωση — το πεδίο κάθε εξόδου υπολογίζεται από την αρχή με τα νέα κόστη
+                    local_fields = [astar_full_field(local_pathfinderPM, goal_cell) for goal_cell in exit_cells]  # νέος υπολογισμός όλων των πεδίων (Dijkstra ανά έξοδο)
+
+                    # Re-extract paths for all agents using the updated planners
+                    # Εκ νέου εξαγωγή διαδρομών για όλους τους agents από τους ενημερωμένους planners
+                    for a in allagents(model_run)                                                       # για κάθε agent
+                        start = world_to_cell(a.pos, size(local_NPM_int))                               # cell της τρέχουσας θέσης του agent
+                        paths = [extract_field_path(local_pathfinderPM, fld, start, goal) for (fld, goal) in zip(local_fields, exit_cells)]  # διαδρομή προς κάθε έξοδο από τα νέα πεδία                        # διαδρομή προς κάθε έξοδο από τους ενημερωμένους planners
+                        a.path = choose_best_path(paths)                                                # κρατιέται η συντομότερη διαδρομή
+                    end
+                else
+                    # Per agent: νέα διαδρομή με τον A* του Agents.jl για κάθε agent από την τρέχουσα θέση του (από την αρχή)
+                    for a in allagents(model_run)                                                       # επανασχεδιασμός για όλους τους agents
+                        plan_best_route!(a, model_run.goal, local_pathfinderPM)                         # νέα διαδρομή προς την καλύτερη έξοδο με plan_best_route!
+                    end
                 end
             end
             replan_time += tm_replan.time                                                           # συσσώρευση χρόνου επανασχεδιασμού
@@ -419,7 +593,7 @@ function run_one_benchmark(; num_agents::Int, t_steps::Int = BENCHMARK_T_STEPS, 
         track_outcomes!(evac_t, tl3_t, model_run, step_idx * dt)                                    # καταγραφή διαφυγών/ανικανοτήτων (εκτός χρονομέτρησης)
     end
 
-    route_of = a -> get(local_pathfinderPM.agent_paths, a.id, ())                                   # συνάρτηση που επιστρέφει τα εναπομείναντα waypoints του agent από τον pathfinder (agent_paths· κενή αν δεν υπάρχει)
+    route_of = PATHFINDER_TYPE == "full_field" ? (a -> a.path) : (a -> get(local_pathfinderPM.agent_paths, a.id, ()))  # εναπομείναντα waypoints: grid path (full_field) ή agent_paths του A* (per_agent)
     outcomes, agent_rows = evaluate_outcomes!(                                                      # ταξινόμηση των agents σε Evacuated/Incapacitated/Stranded στο T και προβολή (βλ. evaluate_outcomes!)
         model_run, route_of, evac_t, tl3_t, t_steps * dt; project = project,
     )

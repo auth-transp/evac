@@ -318,15 +318,29 @@ function choose_best_path(paths::Vector{Vector{Tuple{Int,Int}}})
 end
 
 # --- Benchmark parameters ---
+# Pathfinder type (as in the SLAB video scripts): environment variable EVAC_PATHFINDER = full_field | per_agent (default per_agent).
+# Τύπος pathfinder (όπως στα SLAB βίντεο-scripts): μεταβλητή περιβάλλοντος EVAC_PATHFINDER = full_field | per_agent (προεπιλογή per_agent).
+const PATHFINDER_TYPE = lowercase(get(ENV, "EVAC_PATHFINDER", "per_agent"))                         # επιλογή τύπου pathfinder για όλο το benchmark
+PATHFINDER_TYPE in ("full_field", "per_agent") || error("Άγνωστος τύπος pathfinder «$(PATHFINDER_TYPE)»: χρησιμοποίησε full_field ή per_agent")  # έλεγχος της τιμής
+println("Pathfinder type: ", PATHFINDER_TYPE == "full_field" ? "Full field" : "Per agent")          # ενημερωτικό μήνυμα
 const BENCHMARK_SCENARIO = "SCENARIO 3"                                                             # σενάριο (φάκελος) του benchmark: στο όνομα και στη θέση του αρχείου Excel και στο Summary
-const BENCHMARK_ALGORITHM = "DStarLite SLAB"                                                        # όνομα αλγορίθμου (στις παραμέτρους του Summary και στο όνομα του αρχείου Excel)
-const BENCHMARK_DESCRIPTION = "D* Lite on AbsolutePenaltyMap = heightmap + current CM; incremental planner update on each CM switch | CMs from the SLAB dispersion model"  # σύντομη περιγραφή του σεναρίου (γράφεται στο Summary)
+const BENCHMARK_ALGORITHM = PATHFINDER_TYPE == "full_field" ? "DStarLite SLAB" : "DStarLiteFocused SLAB"  # όνομα αλγορίθμου ανάλογα με τον τύπο pathfinder (Summary και όνομα του αρχείου Excel)
+const BENCHMARK_DESCRIPTION = PATHFINDER_TYPE == "full_field" ?                                     # σύντομη περιγραφή του σεναρίου ανάλογα με τον τύπο pathfinder (γράφεται στο Summary)
+    "D* Lite full-field (one planner per exit, no start, h = 0) on AbsolutePenaltyMap = heightmap + current CM; incremental planner update on each CM switch | CMs from the SLAB dispersion model" :
+    "D* Lite focused per agent (one planner per agent and exit, s_start = agent cell, admissible heuristic) on AbsolutePenaltyMap = heightmap + current CM; incremental update on each CM switch | CMs from the SLAB dispersion model"
 const BENCHMARK_MAX_RUNS = 100                                                                      # αριθμός runs ανά πλήθος agents
 const BENCHMARK_AGENT_COUNTS = [5, 10, 25, 50, 75, 100]                                             # πλήθη agents που δοκιμάζονται (ένα φύλλο Excel για κάθε πλήθος)
 const BENCHMARK_TL_CAP_PER_AGENT = 3.0                                                              # άνω όριο TL ανά agent για το άθροισμα SumTL_capped
 const TL_INCAPACITATED = 3.0                                                                        # TL από το οποίο ο agent θεωρείται ανίκανος (ταχύτητα 0, βλ. agent_step!)
 const PROJECTION_MAX_STEPS = 10800                                                                  # μέγιστα επιπλέον βήματα της προβολής (3 ώρες, χωρίς χρονομέτρηση) για την επίλυση των stranded agents μετά το T
-const BENCHMARK_EXTRA_CONFIG = Tuple{String,Any}[]                                                  # επιπλέον παράμετροι του σεναρίου για το Summary (καμία σε αυτό το σενάριο)
+const FOCUSED_HEURISTIC = :delta_cost                                                               # ευρετική h(s_start, s) των focused planners: απόσταση του βασικού metric (MaxDistance) χωρίς penalties, επιτρεπτή (h ≤ c*), όπως στα πειράματα του paper
+const BENCHMARK_EXTRA_CONFIG = PATHFINDER_TYPE == "full_field" ? Tuple{String,Any}[                 # επιπλέον παράμετροι για το Summary ανάλογα με τον τύπο pathfinder
+    ("Planners", "one full-field D* Lite planner per exit (no s_start, h = 0), shared by all agents"),
+] : Tuple{String,Any}[
+    ("Planners", "one focused D* Lite planner per agent AND exit (Koenig & Likhachev 2002, Figure 4)"),
+    ("Focused heuristic", string(FOCUSED_HEURISTIC)),
+]
+pushfirst!(BENCHMARK_EXTRA_CONFIG, ("Pathfinder type (EVAC_PATHFINDER)", PATHFINDER_TYPE))          # ο τύπος pathfinder γράφεται πρώτος στις επιπλέον παραμέτρους
 
 append!(BENCHMARK_EXTRA_CONFIG, Tuple{String,Any}[                                                  # παράμετροι της περίπτωσης SLAB για το Summary (βλ. το μπλοκ φόρτωσης)
     ("CMs", "SLAB dispersion model (scripts/slab_to_concentration_maps.jl)"),
@@ -363,9 +377,16 @@ separately from pure simulation stepping. Pathfinding allocations / GC time are 
 Agent outcomes (evacuated / incapacitated / stranded + projection) are tracked outside the
 timed regions — see `evaluate_outcomes!`.
 
-Pathfinding (D* Lite): initial planning is the planner init (one planner per exit) plus the first path
-extraction for every agent; on every CM switch the planners are updated incrementally with
-`update_after_cm_change!` for the changed cells and the paths are re-extracted.
+Pathfinding depends on `PATHFINDER_TYPE` (env `EVAC_PATHFINDER`):
+
+- `full_field`: initial planning is the planner init (one planner per exit) plus the first path
+  extraction for every agent; on every CM switch the planners are updated incrementally with
+  `update_after_cm_change!` for the changed cells and the paths are re-extracted.
+- `per_agent` (default): one planner per agent AND exit, built with the agent's cell as `s_start`
+  and the admissible heuristic `FOCUSED_HEURISTIC` (Koenig & Likhachev 2002, Figure 4: ComputeShortestPath
+  stops as soon as `s_start` is locally consistent, instead of emptying the queue). Initial planning = all
+  planner inits + the first path extraction; on every CM switch every planner gets the agent's current cell
+  ({35''}) and the changed cells ({37''-48''} via `update_after_cm_change!`), and the paths are re-extracted.
 
 No CSV/video is written from this function; higher-level code handles aggregation/Excel.
 """
@@ -438,13 +459,27 @@ function run_one_benchmark(; num_agents::Int, t_steps::Int = BENCHMARK_T_STEPS, 
     grid_dims  = size(NPM_int)                                                                      # διαστάσεις του χάρτη (cells)
     exit_cells = [world_to_cell(g, grid_dims) for g in dests]                                       # cell κάθε εξόδου
 
-    tm_init = @timed [init_planner(local_pathfinderPM, goal_cell) for goal_cell in exit_cells]      # χρονομέτρηση της αρχικοποίησης: ένας planner D* Lite ανά έξοδο
-    local_planners = tm_init.value                                                                  # οι planners (ένας ανά έξοδο)
+    if PATHFINDER_TYPE == "full_field"
+        # Full field: ένας D* Lite planner ανά έξοδο, κοινός για όλους τους agents (h ≡ 0, τρέχει μέχρι να αδειάσει η ουρά)
+        tm_init = @timed [init_planner(local_pathfinderPM, goal_cell) for goal_cell in exit_cells]      # χρονομέτρηση της αρχικοποίησης: ένας planner D* Lite ανά έξοδο
+        local_planners = tm_init.value                                                                  # οι planners (ένας ανά έξοδο)
 
-    tm_extract = @timed for a in allagents(model_run)                                               # χρονομέτρηση της εξαγωγής των αρχικών διαδρομών όλων των agents
-        start = world_to_cell(a.pos, grid_dims)                                                     # cell εκκίνησης του agent
-        paths = [extract_path(p, start) for p in local_planners]                                    # διαδρομή προς κάθε έξοδο
-        a.path = choose_best_path(paths)                                                            # κρατιέται η συντομότερη διαδρομή
+        tm_extract = @timed for a in allagents(model_run)                                               # χρονομέτρηση της εξαγωγής των αρχικών διαδρομών όλων των agents
+            start = world_to_cell(a.pos, grid_dims)                                                     # cell εκκίνησης του agent
+            paths = [extract_path(p, start) for p in local_planners]                                    # διαδρομή προς κάθε έξοδο
+            a.path = choose_best_path(paths)                                                            # κρατιέται η συντομότερη διαδρομή
+        end
+    else
+        # Ένας focused planner ανά agent ΚΑΙ έξοδο (Koenig & Likhachev 2002): s_start = cell του agent, ευρετική FOCUSED_HEURISTIC.
+        # Το ComputeShortestPath σταματά μόλις η s_start γίνει συνεπής, αντί να αδειάσει την U (full-field).
+        agent_list = collect(allagents(model_run))                                                      # οι agents του run (σταθερή σειρά για όλο το run)
+        tm_init = @timed Dict(a.id => [init_planner(local_pathfinderPM, goal_cell, world_to_cell(a.pos, grid_dims); heuristic = FOCUSED_HEURISTIC) for goal_cell in exit_cells] for a in agent_list)  # χρονομέτρηση της αρχικοποίησης: για κάθε agent ένας focused planner D* Lite ανά έξοδο
+        agent_planners = tm_init.value                                                                  # οι planners ανά agent id (ένας ανά έξοδο)
+
+        tm_extract = @timed for a in agent_list                                                         # χρονομέτρηση της εξαγωγής των αρχικών διαδρομών
+            paths = [extract_path(p, p.s_start) for p in agent_planners[a.id]]                          # διαδρομή προς κάθε έξοδο από τη θέση του agent (s_start)
+            a.path = choose_best_path(paths)                                                            # κρατιέται η συντομότερη διαδρομή
+        end
     end
 
     initial_pf_time = tm_init.time + tm_extract.time                                                # αρχικός χρόνος σχεδιασμού = αρχικοποίηση planners + εξαγωγή διαδρομών (s)
@@ -472,15 +507,27 @@ function run_one_benchmark(; num_agents::Int, t_steps::Int = BENCHMARK_T_STEPS, 
                 changed_cells = find_changed_cells(local_prev_NPM_int, local_NPM_int)               # τα cells που άλλαξαν σε σχέση με τον προηγούμενο χάρτη
                 local_prev_NPM_int .= local_NPM_int                                                 # ο προηγούμενος χάρτης κόστους γίνεται ο τρέχων
                 Pathfinding.penaltymap(local_pathfinderPM) .= local_NPM_int                         # συγχρονισμός του penalty map του D* Lite pathfinder (in-place)
-                for planner in local_planners                                                       # για κάθε planner (έξοδο)
-                    update_after_cm_change!(planner, changed_cells)                                 # αυξητική ενημέρωση του planner για τα αλλαγμένα cells
+                if PATHFINDER_TYPE == "full_field"
+                    # Full field: ενημέρωση κάθε planner (ένας ανά έξοδο) μόνο για τα cells που άλλαξαν
+                    for planner in local_planners                                                       # για κάθε planner (έξοδο)
+                        update_after_cm_change!(planner, changed_cells)                                 # αυξητική ενημέρωση του planner για τα αλλαγμένα cells
+                    end
+                else
+                    # Per agent: κάθε focused planner παίρνει τη νέα θέση του agent ({35''}) και τα αλλαγμένα cells ({37''-48''})
+                    for a in agent_list                                                                 # για κάθε agent
+                        start = world_to_cell(a.pos, grid_dims)                                         # cell της τρέχουσας θέσης του agent = νέα s_start
+                        for planner in agent_planners[a.id]                                             # για κάθε planner (έξοδο) του agent
+                            update_after_cm_change!(planner, changed_cells, start)                      # {35''} s_start = start, {38''-39''} k_m, {40''-47''} αλλαγμένες ακμές, {48''} ComputeShortestPath
+                        end
+                    end
                 end
 
                 # Re-extract paths for all agents using the updated planners
                 # Εκ νέου εξαγωγή διαδρομών για όλους τους agents από τους ενημερωμένους planners
                 for a in allagents(model_run)                                                       # για κάθε agent
                     start = world_to_cell(a.pos, size(local_NPM_int))                               # cell της τρέχουσας θέσης του agent
-                    paths = [extract_path(p, start) for p in local_planners]                        # διαδρομή προς κάθε έξοδο από τους ενημερωμένους planners
+                    ps = PATHFINDER_TYPE == "full_field" ? local_planners : agent_planners[a.id]    # οι planners που εξυπηρετούν τον agent (κοινοί ανά έξοδο ή δικοί του)
+                    paths = [extract_path(p, start) for p in ps]                                    # διαδρομή προς κάθε έξοδο από τους ενημερωμένους planners
                     a.path = choose_best_path(paths)                                                # κρατιέται η συντομότερη διαδρομή
                 end
             end
